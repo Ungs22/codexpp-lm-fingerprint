@@ -1,7 +1,7 @@
 {
   "id": "lm-fingerprint",
   "name": "模型指纹检测",
-  "version": "2.1.1",
+  "version": "2.2.0",
   "description": "复用 Codex API，模型指纹匹配状态、悬浮历史、按对话完成和间隔自动检测、有限重试与逐样本结果。",
   "engines": {
     "codexpp": 1

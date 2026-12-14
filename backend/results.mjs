@@ -1,11 +1,24 @@
 import { setTimeout as delay } from 'node:timers/promises';
 const valid = s => ['complete', 'truncated'].includes(s.state);
+export function modelNames(id, display) {
+  const names = [id, display];
+  if (id === 'gpt-6-astra' && display === 'gpt-6-astra/6.1-sol') names.push('gpt-6.1-sol');
+  return names.filter(Boolean).map(n => n.toLowerCase());
+}
 export function identity(model, analysis) {
   if (!analysis?.prediction || !['scored', 'partial'].includes(analysis.decision)) return null;
-  const names = [analysis.prediction, analysis.prediction_name];
-  // This is the explicit merged group in the official reference bank, not fuzzy matching.
-  if (analysis.prediction === 'gpt-6-astra' && analysis.prediction_name === 'gpt-6-astra/6.1-sol') names.push('gpt-6.1-sol');
-  return names.some(n => n?.toLowerCase() === model.toLowerCase());
+  return modelNames(analysis.prediction, analysis.prediction_name).includes(model.toLowerCase());
+}
+// SDK results contain the complete ranking for the bank used by this round.
+function unsupported(record) {
+  const results = record.result?.analysis?.results;
+  return record.kind === 'online' && !!results?.length &&
+    !results.some(item => modelNames(item.model, item.display_name).includes(record.model.toLowerCase()));
+}
+export function markCoverage(record) {
+  if (!unsupported(record)) return;
+  record.quality = { ...record.quality, supported: false, matched: null };
+  record.alert = null;
 }
 export function correction(result, api) {
   return api === 'responses' && (result.samples || []).some(s => /HTTP 400/.test(s.error || '') && /messages/.test(s.error) && /Field required|missing/.test(s.error));
@@ -60,6 +73,7 @@ export async function runDetection(d, record, config, {signal, save, onSample, i
     attempt.samples = sampleResults(d,result);
     record.result = result; record.effectiveApi = api;
     record.quality = quality(record.model,result,record.attempts,record.options.lowConfidenceThreshold);
+    markCoverage(record);
     save(record); signal.throwIfAborted();
     if (!corrected && correction(result,api)) {
       corrected = true; api = 'chat_completions';

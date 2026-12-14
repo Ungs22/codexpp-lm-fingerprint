@@ -1,18 +1,17 @@
+import { createReference } from './reference.mjs';
 import { runDetection } from './results.mjs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { loadDetector, generateChallenges, buildRequest } from '../vendor/lmfpd-sdk.mjs';
+import { generateChallenges, buildRequest } from '../vendor/lmfpd-sdk.mjs';
 import { createConnections, sourceScope } from './connections.mjs';
 import { createStore, summarize, fingerprintChange } from './history.mjs';
 
 const activeStates = new Set(['queued', 'loading', 'running', 'cancelling']);
 export default function createBackend({ dataDir, emit = () => {}, sessionQuery }, dependencies = {}) {
   const connections = dependencies.connections || createConnections();
-  const load = dependencies.load || loadDetector;
   const now = dependencies.now || Date.now;
   const store = createStore(dataDir);
   let prefs = store.preferences();
-  let detectorPromise;
   let current = null;
   let pumping = false;
   let activity = null;
@@ -22,13 +21,12 @@ export default function createBackend({ dataDir, emit = () => {}, sessionQuery }
   const queue = [], runtime = new Map();
   const iso = () => new Date(now()).toISOString();
   const all = () => [...store.records.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
-  const detector = () => {
-    if (!detectorPromise) {
-      detectorPromise = load({ cache: join(dataDir, 'reference-data.bin') });
-      detectorPromise.catch(() => { detectorPromise = undefined; });
-    }
-    return detectorPromise;
-  };
+  const cache = join(dataDir, 'reference-data.bin');
+  const reference = createReference(cache, now, () => {
+    revision++;
+    emit('reference-changed', reference.info());
+  });
+  const detector = dependencies.load ? () => dependencies.load({ cache }) : reference.detector;
   function save(record) { store.save(record); revision++; }
   function publicSource(c, selection) {
     return { selection, scope: c.scope, profileId: c.profileId, label: selection === 'current' ? 'Codex 当前使用' : c.profileName, baseUrl: c.baseUrl, api: c.api };
@@ -55,7 +53,7 @@ export default function createBackend({ dataDir, emit = () => {}, sessionQuery }
       if (!latest[key]) latest[key] = summarize(r);
     }
     const focused = current ? { ...summarize(current), samples: current.samples } : null;
-    return { revision, preferences: prefs, current: focused,
+    return { revision, reference: reference.info(), preferences: prefs, current: focused,
       queue: queue.map(id => summarize(store.records.get(id))),
       latest: Object.values(latest), history: records.slice(0, 60).map(summarize), historyTotal: records.length,
       automatic: { ...prefs.automatic, activeModel: activity?.model || '', lastActivity: activity?.at || null, busy: activity?.busy || false } };
@@ -165,7 +163,14 @@ export default function createBackend({ dataDir, emit = () => {}, sessionQuery }
     return { ...catalog(), status: status() };
   }
   return {
-    bootstrap: () => ({ ...catalog(), status: status() }),
+    async bootstrap() {
+      await reference.ready;
+      return { ...catalog(), status: status() };
+    },
+    checkReference() {
+      reference.check();
+      return status();
+    },
     status,
     configure,
     enqueue,

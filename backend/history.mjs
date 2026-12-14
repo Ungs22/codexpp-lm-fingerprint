@@ -1,4 +1,4 @@
-import { identity, explanation } from './results.mjs';
+import { identity, explanation, markCoverage } from './results.mjs';
 import { mkdirSync, readFileSync, writeFileSync, renameSync, readdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 export function createStore(dataDir) {
@@ -21,6 +21,8 @@ export function createStore(dataDir) {
       record.error = '检测在拓展重载或宿主退出时中断，未自动重新发送请求。';
       write(join(directory, file), record);
     }
+    // Derive coverage for older records in memory only, from their original bank.
+    markCoverage(record);
     records.set(record.id, record);
   }
   return {
@@ -31,6 +33,7 @@ export function createStore(dataDir) {
   };
 }
 export function fingerprintChange(record, previous) {
+  if (record.quality?.supported === false || previous?.quality?.supported === false) return null;
   const a = record.result?.analysis, b = previous?.result?.analysis;
   if (!a || !b || a.decision !== 'scored' || b.decision !== 'scored') return null;
   if (record.builtAt !== previous.builtAt || JSON.stringify(a.model_version) !== JSON.stringify(b.model_version)) return null;

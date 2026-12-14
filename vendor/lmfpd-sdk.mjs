@@ -1318,7 +1318,7 @@ function detectOptions(input) {
 }
 
 // sdk/ts/src/data.ts
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { dirname, join as join2 } from "node:path";
 
@@ -2015,8 +2015,9 @@ async function writeCache(path, bundle, detector) {
     await mkdir(dirname(path), { recursive: true });
     await writeFile(staging, Buffer.concat([length, bundle, detector]));
     await rename(staging, path);
-  } catch {
+  } catch (error) {
     await rm(staging, { force: true }).catch(() => {});
+    throw error;
   }
 }
 async function download(url, timeoutMs) {
@@ -2025,7 +2026,8 @@ async function download(url, timeoutMs) {
     throw new Error(`HTTP ${response.status}`);
   return new Uint8Array(await response.arrayBuffer());
 }
-async function refresh(sources, cachePath, cachedVersion) {
+// Codex++ needs an awaitable update, including persistence failures.
+async function refresh(sources, cachePath, cachedVersion, builtAt) {
   const failures = [];
   for (const source of sources) {
     try {
@@ -2035,15 +2037,19 @@ async function refresh(sources, cachePath, cachedVersion) {
         throw new Error(`data schema ${bundle.schema}/${bundle.detector_schema} is not supported by this SDK version. Upgrade lmfpd.`);
       }
       const file = bundle.files[DETECTOR];
+      if (builtAt && Date.parse(bundle.built_at) < Date.parse(builtAt))
+        throw new Error("指纹库镜像版本早于本地版本。");
       if (file.sha256 === cachedVersion) {
         const now = new Date;
-        await utimes(cachePath, now, now).catch(() => {});
+        await utimes(cachePath, now, now);
         return;
       }
       const parts = [];
       for (const part of file.parts)
         parts.push(await download(`${source}chunks/${part}`, 120000));
       const detectorBytes = decompress(Buffer.concat(parts));
+      if (createHash("sha256").update(detectorBytes).digest("hex") !== file.sha256)
+        throw new Error("指纹库 SHA-256 校验未通过。");
       const data = referenceData(bundle, decodeDetector(detectorBytes));
       await writeCache(cachePath, bundleBytes, detectorBytes);
       return data;
@@ -2137,7 +2143,9 @@ function buildRequest(config, prompt) {
 async function requestSample2(config, challenge) {
   return canonicalSample(await requestSample(detectOptions(config), challenge, new AbortController().signal, () => {}));
 }
+// Local exports for the Codex++ reference manager. Scoring is unchanged.
 export {
+  readCache, refresh, createDetector,
   DEFAULT_DATA_URLS,
   Detector,
   buildRequest,
