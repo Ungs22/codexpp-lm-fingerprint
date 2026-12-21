@@ -6,6 +6,79 @@ import toml from '../vendor/smol-toml.cjs';
 import { buildRequest } from '../vendor/lmfpd-sdk.mjs';
 
 const unique = values => [...new Set(values.filter(v => typeof v === 'string' && v.trim()).map(v => v.trim()))];
+const OFFICIAL_BASE_URL = 'https://chatgpt.com/backend-api/codex';
+
+function jsonObject(contents) {
+  if (typeof contents !== 'string' || !contents.trim()) return null;
+  try {
+    const value = JSON.parse(contents);
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+  } catch { return null; }
+}
+
+function jwtClaims(token) {
+  if (typeof token !== 'string') return null;
+  const part = token.split('.')[1];
+  if (!part) return null;
+  try {
+    const value = Buffer.from(part.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+    const claims = JSON.parse(value);
+    return claims && typeof claims === 'object' ? claims : null;
+  } catch { return null; }
+}
+
+function officialAuth(contents) {
+  const value = jsonObject(contents);
+  const tokens = value?.tokens && typeof value.tokens === 'object' ? value.tokens : value;
+  const accessToken = typeof tokens?.access_token === 'string' ? tokens.access_token.trim() : '';
+  if (!accessToken) return null;
+  const idClaims = jwtClaims(tokens?.id_token) || {};
+  const accessClaims = jwtClaims(accessToken) || {};
+  const authClaims = idClaims['https://api.openai.com/auth'] || accessClaims['https://api.openai.com/auth'] || {};
+  const accountId = String(tokens?.account_id || authClaims.chatgpt_account_id || '').trim();
+  const subject = String(idClaims.sub || accessClaims.sub || authClaims.chatgpt_user_id || '').trim();
+  const issuer = String(idClaims.iss || accessClaims.iss || 'https://auth.openai.com').trim();
+  const identity = [issuer, subject, accountId].every(Boolean) ? `${issuer}|${subject}|${accountId}` : '';
+  return { apiKey: accessToken, identity, accountId };
+}
+
+function selectedNativeAccountRef(settings) {
+  const selection = settings?.nativeAuthSelection;
+  return selection?.mode === 'account' && typeof selection.accountRef === 'string' ? selection.accountRef : '';
+}
+
+function providerMatchesRef(provider, ref) {
+  const relay = provider?.relay || {};
+  return [provider?.source, relay.id, relay.profileId].some(value => value && value === ref);
+}
+
+function accountFromProvider(provider, accountId = '') {
+  const relay = provider?.relay || {};
+  if (!accountId) return officialAuth(relay.authContents);
+  const account = Array.isArray(relay.accounts) ? relay.accounts.find(item => item?.id === accountId) : null;
+  return officialAuth(account?.authContents);
+}
+
+function authFromGateway(gateway, ref) {
+  if (!ref) return null;
+  const [providerRef, ...accountParts] = ref.split('~');
+  const accountId = accountParts.join('~');
+  for (const provider of gateway?.providers || []) {
+    if (providerMatchesRef(provider, ref) || providerMatchesRef(provider, providerRef)) {
+      const auth = accountFromProvider(provider, accountId);
+      if (auth) return auth;
+    }
+  }
+  return null;
+}
+
+function liveOfficialAuth(paths) {
+  const file = join(paths.codexHome, 'auth.json');
+  if (!existsSync(file)) return null;
+  try { return officialAuth(readFileSync(file, 'utf8')); }
+  catch { return null; }
+}
+
 export function sourceScope(profileId, baseUrl, api, keyId = '') {
   return createHash('sha256').update(JSON.stringify([profileId, baseUrl.replace(/\/$/, ''), api, keyId])).digest('hex').slice(0, 24);
 }
@@ -20,7 +93,7 @@ export function systemPaths(env = process.env, home = homedir()) {
   return { settings, gateway: join(stateDir, 'gateway.json'), codexHome: env.CODEX_HOME || join(home, '.codex') };
 }
 export function createConnections(paths = systemPaths()) {
-  function readCatalog(profile, extraModels = []) {
+  function readCatalog(profile, extraModels = [], settings = {}, gateway = {}) {
     let config;
     try { config = toml.parse(profile.configContents || ''); }
     catch { throw new Error(`API「${profile.name}」的 TOML 配置解析失败，请在 Codex++ 中检查该配置。`); }
@@ -32,8 +105,9 @@ export function createConnections(paths = systemPaths()) {
       catch { throw new Error(`API「${profile.name}」的鉴权配置不是有效 JSON。`); }
     }
     const api = ({ responses: 'responses', chat: 'chat_completions', chat_completions: 'chat_completions', anthropic: 'messages', messages: 'messages', gemini: 'gemini' })[profile.protocol || provider.wire_api || 'responses'];
-    const baseUrl = profile.upstreamBaseUrl || provider.base_url || profile.baseUrl || '';
-    const apiKey = selected?.apiKey || provider.experimental_bearer_token || (provider.env_key ? process.env[provider.env_key] : '') || auth.OPENAI_API_KEY || '';
+    let baseUrl = profile.upstreamBaseUrl || provider.base_url || profile.baseUrl || '';
+    let apiKey = selected?.apiKey || provider.experimental_bearer_token || (provider.env_key ? process.env[provider.env_key] : '') || auth.OPENAI_API_KEY || '';
+    let effectiveApi = api;
     const configured = unique([config.model, ...(profile.modelList || '').split(/[\s,]+/)]);
     let localModels = [];
     if (config.model_catalog_json) {
@@ -44,13 +118,26 @@ export function createConnections(paths = systemPaths()) {
       }
     }
     let unavailable = '';
-    if (profile.relayMode === 'official' && !profile.officialMixApiKey) unavailable = '该档案使用账号登录，未提供可供指纹 SDK 直接调用的 API Key。';
-    else if (!api) unavailable = '此 API 的协议尚未受指纹 SDK 支持。';
+    const isOfficial = profile.relayMode === 'official' && !profile.officialMixApiKey;
+    let credentials = null;
+    if (isOfficial) {
+      const accountRef = profile.officialAccountRef || selectedNativeAccountRef(settings);
+      const linked = (gateway.providers || []).find(item => item.enabled && item.linkedCodexRelay === profile.id);
+      credentials = authFromGateway(gateway, accountRef)
+        || officialAuth(linked?.relay?.authContents)
+        || officialAuth(profile.authContents)
+        || liveOfficialAuth(paths);
+      baseUrl = OFFICIAL_BASE_URL;
+      effectiveApi = 'responses';
+      apiKey = credentials?.apiKey || '';
+      if (!credentials) unavailable = '当前是官方账号登录，但没有可用于模型指纹检测的登录凭据。';
+    } else if (!api) unavailable = '此 API 的协议尚未受指纹 SDK 支持。';
     else if (!baseUrl || !apiKey) unavailable = '此 API 缺少地址或可用密钥，请先在 Codex++ 中完成配置。';
     const models = unique([...configured, ...localModels, ...extraModels]);
+    const identity = isOfficial ? (credentials?.identity || '') : '';
     return {
-      profileId: profile.id, profileName: profile.name, baseUrl, api, apiKey,
-      scope: sourceScope(profile.id, baseUrl, api, selected?.id),
+      profileId: profile.id, profileName: profile.name, baseUrl, api: effectiveApi, apiKey,
+      scope: sourceScope(isOfficial ? `official:${profile.id}` : profile.id, baseUrl, effectiveApi, identity || selected?.id),
       defaultModel: config.model || configured[0] || '', configured, models,
       effort: config.model_reasoning_effort || '', unavailable,
     };
@@ -62,13 +149,13 @@ export function createConnections(paths = systemPaths()) {
     for (const p of settings.relayProfiles || []) {
       const linked = (gateway.providers || []).find(g => g.enabled && g.linkedCodexRelay === p.id);
       const extra = linked ? [...(linked.upstreamNew || []), ...(linked.relay?.modelList || '').split(/[\s,]+/)] : [];
-      connections.set('profile:' + p.id, readCatalog(p, extra));
+      connections.set('profile:' + p.id, readCatalog(p, extra, settings, gateway));
     }
     for (const g of gateway.providers || []) {
       if (!g.enabled || !g.relay || connections.has('profile:' + g.linkedCodexRelay)) continue;
-      connections.set('gateway:' + g.relay.id, readCatalog(g.relay, g.upstreamNew || []));
+      connections.set('gateway:' + g.relay.id, readCatalog(g.relay, g.upstreamNew || [], settings, gateway));
     }
-    const active = connections.get('profile:' + settings.activeRelayId);
+    const active = connections.get('profile:' + settings.activeRelayId) || connections.get('gateway:' + settings.activeRelayId);
     if (active) connections.set('current', active);
     const publicSources = [...connections].map(([id, c]) => ({
       id, label: id === 'current' ? 'Codex 当前使用' : c.profileName==='系统默认' ? '当前使用（固定 API）' : c.profileName,

@@ -14,7 +14,12 @@ codexPlus.extension((ctx) => {
   const button = (label, fn, cls) => { const b = el('button', label, cls); b.type = 'button'; b.onclick = event => { event.preventDefault(); event.stopPropagation(); Promise.resolve().then(fn).catch(fail); }; return b; };
   function fail(error) { if (disposed) return; const message = error.message || String(error); for (const v of views) setText(v.root.querySelector('[data-error]'), message); ctx.toast(message, { type: 'error' }); }
   function accept(data) { if (disposed) return; if (data.sources) sources = data.sources; status = data.status || data; for (const v of views) update(v); updateSlots(); decorate(); }
-  async function bootstrap() { accept(await ctx.backend.call('bootstrap')); }
+  let bootstrapSerial = 0;
+  async function bootstrap() {
+    const serial = ++bootstrapSerial;
+    const data = await ctx.backend.call('bootstrap');
+    if (serial === bootstrapSerial) accept(data);
+  }
   function configure(input) {
     const next = mutation.then(() => ctx.backend.call('configure', input)).then(accept);
     mutation = next.catch(() => {}); return next;
@@ -502,6 +507,8 @@ codexPlus.extension((ctx) => {
   });
   ctx.on('sessionContext/changed', scan);
   ctx.on('relayProfile/switched', () => bootstrap().catch(fail));
+  ctx.on('settings/loaded', () => bootstrap().catch(fail));
+  ctx.on('settings/changed', () => bootstrap().catch(fail));
   ctx.on('modelCatalog/changed', () => bootstrap().catch(fail));
   ctx.backend.on('reference-changed', bank => {
     if (!status || disposed) return;
